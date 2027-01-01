@@ -9,8 +9,15 @@ from openai import AsyncOpenAI, AsyncAzureOpenAI
 
 from agent.config import settings
 from agent.conversation_store import conversation_store
-from agent.instructions import AGENT_SYSTEM_PROMPT
+from agent.instructions import AGENT_SYSTEM_PROMPT, RAG_SYSTEM_PROMPT
 from agent.mcp_client import mcp_client
+from agent.rag_client import (
+    RAGClientError,
+    expand_query,
+    format_context,
+    rag_client,
+    strip_untrusted_links,
+)
 from agent.models import AgentTurnRequest, AgentTurnResponse, ToolInvocation
 
 logger = logging.getLogger(__name__)
@@ -27,6 +34,12 @@ _CREATE_INTENT = re.compile(
     r".{0,35}\b(ticket|support ticket|case|incidente|caso)\b|"
     r"\b(ticket|support ticket|case|incidente|caso)\b"
     r".{0,35}\b(create|open|log|submit|raise|crear|abrir|registrar|generar|levantar)\b",
+    re.IGNORECASE,
+)
+
+_TICKET_CONTEXT = re.compile(
+    r"\b(ticket|tickets|support ticket|support tickets|incidente|incidentes|caso|casos|"
+    r"solicitud de soporte|solicitudes de soporte)\b",
     re.IGNORECASE,
 )
 
@@ -73,6 +86,11 @@ def _can_create_ticket(history: List[Dict[str, Any]]) -> bool:
     )
     detail_term_count = sum(term in previous_assistant for term in _DETAIL_TERMS)
     return detail_term_count >= 2 and bool(user_messages)
+
+
+def _has_ticket_context(message: str) -> bool:
+    """True only when this turn explicitly refers to a ticket/support record."""
+    return bool(_TICKET_CONTEXT.search(message))
 
 
 def _missing_ticket_fields(history: List[Dict[str, Any]]) -> List[str]:
@@ -163,26 +181,93 @@ class AgentHandler:
                     tool_invocations=[],
                 )
 
-            # Build messages with system prompt and history
-            messages = [{"role": "system", "content": AGENT_SYSTEM_PROMPT}] + history
+            tool_invocations: List[ToolInvocation] = []
 
-            # Get available tools from MCP client
-            tools = mcp_client.get_tools_for_openai()
+            # Knowledge/documentation questions use RAG directly and never
+            # expose ticket-management tools to the model.
+            knowledge_turn = settings.rag_enabled and not _has_ticket_context(request.message)
+            if knowledge_turn:
+                search_query = expand_query(request.message)
+                rag_arguments = json.dumps(
+                    {
+                        "query": request.message,
+                        "search_query": search_query,
+                        "top_k": settings.rag_top_k,
+                        "similarity_threshold": settings.rag_similarity_threshold,
+                    },
+                    ensure_ascii=False,
+                )
+                try:
+                    rag_results = await rag_client.search(search_query)
+                except RAGClientError as error:
+                    reply = str(error)
+                    tool_invocations.append(
+                        ToolInvocation(
+                            tool_name="rag_search",
+                            arguments=rag_arguments,
+                            result_summary=f"Error: RAG_UNAVAILABLE - {reply}",
+                        )
+                    )
+                    conversation_store.add_message(
+                        request.conversation_id, role="assistant", content=reply
+                    )
+                    return AgentTurnResponse(
+                        conversation_id=request.conversation_id,
+                        reply=reply,
+                        tool_invocations=tool_invocations,
+                    )
 
-            logger.info(
-                f"Processing turn for conversation {request.conversation_id} with {len(tools)} tools available"
-            )
+                sources = sorted(
+                    {
+                        str(result.get("repository") or result.get("source") or "unknown")
+                        for result in rag_results
+                    }
+                )
+                tool_invocations.append(
+                    ToolInvocation(
+                        tool_name="rag_search",
+                        arguments=rag_arguments,
+                        result_summary=(
+                            f"Success: Retrieved {len(rag_results)} relevant chunk(s) "
+                            f"from {', '.join(sources)}"
+                        ),
+                    )
+                )
+                context = format_context(rag_results)
+                messages = [
+                    {"role": "system", "content": RAG_SYSTEM_PROMPT},
+                    {
+                        "role": "system",
+                        "content": "Retrieved RAG context:\n\n" + (context or "No relevant chunks were found."),
+                    },
+                ] + history
+                tools = None
+                logger.info(
+                    "Processing RAG-grounded turn for conversation %s with %s chunks",
+                    request.conversation_id,
+                    len(rag_results),
+                )
+            else:
+                # Ticket turns retain the MCP tool workflow.
+                messages = [{"role": "system", "content": AGENT_SYSTEM_PROMPT}] + history
+                tools = mcp_client.get_tools_for_openai()
+                logger.info(
+                    "Processing ticket turn for conversation %s with %s tools available",
+                    request.conversation_id,
+                    len(tools),
+                )
 
-            # Call LLM with function calling
+            # Call LLM with either RAG context (no tools) or ticket tools.
             response = await self.openai_client.chat.completions.create(
                 model=self.model_name,
                 messages=messages,
                 tools=tools if tools else None,
                 tool_choice="auto" if tools else None,
+                max_tokens=settings.llm_max_tokens,
+                temperature=0.2,
             )
 
             assistant_message = response.choices[0].message
-            tool_invocations: List[ToolInvocation] = []
             tool_errors: List[str] = []
             policy_reply: str | None = None
 
@@ -205,7 +290,24 @@ class AgentHandler:
                     # model cannot create a ticket from a greeting, a vague
                     # issue, or an explicit request that lacks required data.
                     record_invocation = True
-                    if tool_name == "create_ticket" and not _can_create_ticket(history):
+                    if not _has_ticket_context(request.message):
+                        logger.warning(
+                            "Blocked %s because the current turn has no ticket context",
+                            tool_name,
+                        )
+                        record_invocation = False
+                        policy_reply = (
+                            "I can manage support tickets, but I don't have access to "
+                            "the project's architecture documentation in this version. "
+                            "The new RAG knowledge service is not connected to this "
+                            "assistant yet."
+                        )
+                        result = {
+                            "isError": True,
+                            "errorCode": "OUT_OF_SCOPE_TOOL_CALL",
+                            "errorMessage": "The turn does not request a ticket operation.",
+                        }
+                    elif tool_name == "create_ticket" and not _can_create_ticket(history):
                         logger.warning(
                             "Blocked create_ticket without explicit user intent"
                         )
@@ -288,6 +390,24 @@ class AgentHandler:
                             )
                         )
 
+                # A policy-deferred call never reached MCP. Return immediately
+                # instead of spending a second model call on a synthetic error.
+                if policy_reply and not tool_invocations:
+                    conversation_store.add_message(
+                        request.conversation_id,
+                        role="assistant",
+                        content=policy_reply,
+                    )
+                    logger.info(
+                        "Turn completed without tools for conversation %s",
+                        request.conversation_id,
+                    )
+                    return AgentTurnResponse(
+                        conversation_id=request.conversation_id,
+                        reply=policy_reply,
+                        tool_invocations=[],
+                    )
+
                 # Add assistant message with tool calls to history
                 conversation_store.add_message(
                     request.conversation_id,
@@ -317,6 +437,8 @@ class AgentHandler:
                 final_response = await self.openai_client.chat.completions.create(
                     model=self.model_name,
                     messages=messages_with_tools,
+                    max_tokens=settings.llm_max_tokens,
+                    temperature=0.2,
                 )
 
                 final_reply = final_response.choices[0].message.content or "Tool executed."
@@ -333,8 +455,17 @@ class AgentHandler:
                     )
 
             else:
-                # No tool calls, use direct response
-                final_reply = assistant_message.content or "I'm here to help with support tickets."
+                # No function call: RAG turns use the grounded direct answer;
+                # ticket turns use the model's conversational response.
+                final_reply = strip_untrusted_links(
+                    assistant_message.content or (
+                        "I could not find enough relevant project documentation to answer that question."
+                        if knowledge_turn
+                        else "I'm here to help with support tickets."
+                    )
+                ) if knowledge_turn else (
+                    assistant_message.content or "I'm here to help with support tickets."
+                )
 
             # Add assistant reply to conversation history
             conversation_store.add_message(

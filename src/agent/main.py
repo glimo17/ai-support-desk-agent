@@ -41,6 +41,7 @@ async def lifespan(app: FastAPI):
     # Shutdown
     logger.info("Shutting down AI Support Desk Agent...")
     await mcp_client.close()
+    await rag_client.close()
     logger.info("Agent shutdown complete")
 
 

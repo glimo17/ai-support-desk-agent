@@ -22,6 +22,17 @@ class Settings(BaseSettings):
     # MCP Server Configuration
     mcp_endpoint_url: str = "http://localhost:32000/mcp"
 
+    # RAG Vectorial Configuration
+    rag_enabled: bool = False
+    rag_base_url: str = "http://localhost:8100"
+    rag_api_key: str = ""
+    rag_top_k: int = 3
+    rag_similarity_threshold: float = 0.2
+    rag_request_timeout: int = 60
+
+    # Generation limits (important for small CPU-only local models)
+    llm_max_tokens: int = 400
+
     # Agent Server Configuration
     agent_port: int = 8000
     agent_host: str = "0.0.0.0"
