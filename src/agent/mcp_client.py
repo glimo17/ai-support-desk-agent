@@ -101,9 +101,42 @@ class MCPClient:
                 }
 
             result = data.get("result", {})
-            logger.info(f"MCP tool '{tool_name}' completed successfully")
+            content = result.get("content", [])
 
-            return {"isError": False, "content": result.get("content", [])}
+            # A tools/call request can succeed at the JSON-RPC transport layer
+            # while the tool itself fails. Honor the standard MCP isError flag
+            # and extract the structured error serialized in text content.
+            if result.get("isError"):
+                error_payload: Dict[str, Any] = {}
+                if content and isinstance(content[0], dict):
+                    text = content[0].get("text", "")
+                    try:
+                        parsed = json.loads(text)
+                        if isinstance(parsed, dict):
+                            error_payload = parsed
+                    except (json.JSONDecodeError, TypeError):
+                        error_payload = {"errorMessage": text}
+
+                error_code = error_payload.get(
+                    "errorCode", "TOOL_EXECUTION_FAILED"
+                )
+                error_message = error_payload.get(
+                    "errorMessage", "Tool execution failed"
+                )
+                logger.error(
+                    "MCP tool '%s' failed: %s - %s",
+                    tool_name,
+                    error_code,
+                    error_message,
+                )
+                return {
+                    "isError": True,
+                    "errorCode": error_code,
+                    "errorMessage": error_message,
+                }
+
+            logger.info(f"MCP tool '{tool_name}' completed successfully")
+            return {"isError": False, "content": content}
 
         except httpx.HTTPError as e:
             logger.error(f"HTTP error calling MCP tool '{tool_name}': {e}")
@@ -121,8 +154,33 @@ class MCPClient:
             }
 
     def get_tools_for_openai(self) -> List[Dict[str, Any]]:
-        """Get tools in OpenAI function calling format."""
-        return [tool.to_openai_function() for tool in self.tools]
+        """Get tools in OpenAI function-calling format.
+
+        `userId` remains part of the MCP create_ticket contract for non-agent
+        clients, but it is intentionally hidden from the LLM. AgentHandler
+        injects the authenticated request user id immediately before calling
+        MCP, preventing fabricated UUIDs.
+        """
+        openai_tools: List[Dict[str, Any]] = []
+        for tool in self.tools:
+            # Deep-copy because the MCP-discovered schema is retained for the
+            # lifetime of the service.
+            converted = json.loads(json.dumps(tool.to_openai_function()))
+            if tool.name == "create_ticket":
+                function = converted["function"]
+                parameters = function.get("parameters", {})
+                parameters.get("properties", {}).pop("userId", None)
+                parameters["required"] = [
+                    field
+                    for field in parameters.get("required", [])
+                    if field != "userId"
+                ]
+                function["description"] = (
+                    f"{function.get('description', '')}. The authenticated user "
+                    "ID is supplied automatically; never ask for or invent it."
+                )
+            openai_tools.append(converted)
+        return openai_tools
 
     async def close(self) -> None:
         """Close the HTTP client."""
