@@ -1,15 +1,23 @@
 """Application configuration using pydantic-settings."""
 
+from typing import Literal
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
-    # Azure OpenAI Configuration
-    azure_openai_endpoint: str
-    azure_openai_deployment_name: str
-    azure_openai_api_key: str
+    # LLM Provider Selection
+    llm_provider: Literal["azure", "ollama"] = "ollama"
+
+    # Azure OpenAI Configuration (only needed if llm_provider="azure")
+    azure_openai_endpoint: str = ""
+    azure_openai_deployment_name: str = ""
+    azure_openai_api_key: str = ""
+
+    # Ollama Configuration (only needed if llm_provider="ollama")
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "llama3.2"
 
     # MCP Server Configuration
     mcp_endpoint_url: str = "http://localhost:32000/mcp"

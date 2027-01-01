@@ -1,10 +1,10 @@
-"""Agent conversation turn handler with Azure OpenAI and MCP integration."""
+"""Agent conversation turn handler with Azure OpenAI or Ollama and MCP integration."""
 
 import json
 import logging
-from typing import List, Tuple
+from typing import List
 
-from openai import AsyncAzureOpenAI
+from openai import AsyncOpenAI, AsyncAzureOpenAI
 
 from agent.config import settings
 from agent.conversation_store import conversation_store
@@ -19,11 +19,21 @@ class AgentHandler:
     """Handles agent conversation turns with NLU and tool orchestration."""
 
     def __init__(self):
-        self.openai_client = AsyncAzureOpenAI(
-            azure_endpoint=settings.azure_openai_endpoint,
-            api_key=settings.azure_openai_api_key,
-            api_version="2024-10-21",
-        )
+        if settings.llm_provider == "azure":
+            logger.info("Initializing with Azure OpenAI")
+            self.openai_client = AsyncAzureOpenAI(
+                azure_endpoint=settings.azure_openai_endpoint,
+                api_key=settings.azure_openai_api_key,
+                api_version="2024-10-21",
+            )
+            self.model_name = settings.azure_openai_deployment_name
+        else:  # ollama
+            logger.info(f"Initializing with Ollama at {settings.ollama_base_url}")
+            self.openai_client = AsyncOpenAI(
+                base_url=f"{settings.ollama_base_url}/v1",
+                api_key="ollama",  # Ollama doesn't require a real key
+            )
+            self.model_name = settings.ollama_model
 
     async def process_turn(self, request: AgentTurnRequest) -> AgentTurnResponse:
         """Process a conversation turn: understand intent, execute tools, compose reply."""
@@ -46,9 +56,9 @@ class AgentHandler:
                 f"Processing turn for conversation {request.conversation_id} with {len(tools)} tools available"
             )
 
-            # Call Azure OpenAI with function calling
+            # Call LLM with function calling
             response = await self.openai_client.chat.completions.create(
-                model=settings.azure_openai_deployment_name,
+                model=self.model_name,
                 messages=messages,
                 tools=tools if tools else None,
                 tool_choice="auto" if tools else None,
@@ -134,7 +144,7 @@ class AgentHandler:
                 ] + tool_results
 
                 final_response = await self.openai_client.chat.completions.create(
-                    model=settings.azure_openai_deployment_name,
+                    model=self.model_name,
                     messages=messages_with_tools,
                 )
 
