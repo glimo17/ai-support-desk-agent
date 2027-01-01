@@ -1,0 +1,9 @@
+# Generated from pyproject.toml for easier pip installation
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.10.0
+pydantic-settings>=2.6.0
+httpx>=0.28.0
+azure-ai-inference>=1.0.0b6
+azure-identity>=1.19.0
+openai>=1.57.0
